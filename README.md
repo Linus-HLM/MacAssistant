@@ -13,6 +13,7 @@ Mac Assistant is a native macOS menu bar app for translating, polishing, and sum
 Clone or download this repository, then run these commands from its root directory.
 
 ```sh
+chmod +x build.sh install.sh
 ./build.sh
 ./install.sh
 open /Applications/MacAssistant.app
