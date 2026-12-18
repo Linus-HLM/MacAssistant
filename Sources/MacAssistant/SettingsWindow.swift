@@ -188,6 +188,7 @@ final class SettingsWindow: NSWindowController, NSWindowDelegate, NSTableViewDat
 
     private func makeModelTab() -> NSView {
         address.stringValue = store.value.model.baseAddress
+        modelName.placeholderString = "Automatic for a single llama.cpp model"
         modelName.stringValue = store.value.model.identifier
         modelThinking.state = store.value.model.thinkingEnabled ? .on : .off
         address.setAccessibilityLabel("Local API Address")
@@ -209,7 +210,7 @@ final class SettingsWindow: NSWindowController, NSWindowDelegate, NSTableViewDat
         let test = ActionButton("Test Connection") { [weak self] in self?.testModel() }
         modelStatus.preferredMaxLayoutWidth = 440
         modelStatus.textColor = .secondaryLabelColor
-        modelStatus.stringValue = demo ? "Demo mode is active." : "Using \(store.value.model.modelName)."
+        modelStatus.stringValue = demo ? "Demo mode is active." : "Using \(store.value.model.displayName)."
         return wrap(column([fields, modelThinking, row([save, test]), modelStatus]))
     }
 
@@ -275,7 +276,7 @@ final class SettingsWindow: NSWindowController, NSWindowDelegate, NSTableViewDat
         shortcutNotice.preferredMaxLayoutWidth = 430
         let initial = store.value.toolboxShortcut ?? ToolboxShortcut()
         let recorder = ShortcutButton(shortcut: initial)
-        recorder.setAccessibilityLabel("Open Toolbox shortcut")
+        recorder.setAccessibilityLabel("Open Toolbox or Chat shortcut")
         shortcutRepeat.state = initial.needsSecondPress ? .on : .off
         shortcutRepeat.isEnabled = !initial.chord.isCopy
         shortcutRepeat.toolTip = "Command-C uses two presses so regular Copy stays available."
@@ -286,7 +287,7 @@ final class SettingsWindow: NSWindowController, NSWindowDelegate, NSTableViewDat
             self.saveShortcut(ToolboxShortcut(chord: chord, doublePress: self.shortcutRepeat.state == .on))
         }
         let reset = ActionButton("Restore Default") { [weak self] in self?.saveShortcut(ToolboxShortcut()) }
-        let label = NSTextField(labelWithString: "Open Toolbox")
+        let label = NSTextField(labelWithString: "Open Toolbox or Chat")
         return wrap(column([row([label, recorder]), shortcutRepeat, reset, shortcutNotice]))
     }
 
@@ -434,7 +435,7 @@ final class SettingsWindow: NSWindowController, NSWindowDelegate, NSTableViewDat
         do {
             _ = try configuration.endpoint("models")
             store.update { $0.model = configuration }
-            modelStatus.stringValue = "Saved. Using \(configuration.modelName)."
+            modelStatus.stringValue = "Saved. Using \(configuration.displayName)."
         } catch {
             modelStatus.stringValue = error.localizedDescription
         }
@@ -454,7 +455,7 @@ final class SettingsWindow: NSWindowController, NSWindowDelegate, NSTableViewDat
                 if isDemo {
                     self.modelStatus.stringValue = "Demo mode is ready."
                 } else if self.store.value.model == configuration {
-                    self.modelStatus.stringValue = "Connected. Using \(configuration.modelName)."
+                    self.modelStatus.stringValue = "Connected. Using \(configuration.displayName)."
                 } else {
                     self.modelStatus.stringValue = "Connected. Click Save to apply these settings."
                 }

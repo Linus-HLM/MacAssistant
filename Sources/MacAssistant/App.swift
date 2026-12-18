@@ -16,7 +16,6 @@ struct MacAssistant {
 @MainActor
 private final class AssistantController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private enum Stage {
-        case actions
         case chooseLanguage
         case running
         case preview
@@ -30,12 +29,15 @@ private final class AssistantController: NSObject, NSApplicationDelegate, NSMenu
         let location: AssistantPanel.Location
         var action: TextAction?
         var target: TranslationLanguage?
-        var stage = Stage.actions
+        var stage = Stage.preview
         var content = ModelContent()
         var followUps: [FollowUpTurn] = []
         var notice = ""
         var complete = false
         var allowReplacement = true
+
+        var isChat: Bool { action == nil }
+        var copyText: String { isChat ? followUps.last?.content.text ?? "" : content.text }
     }
 
     private let preferences = PreferenceStore()
@@ -235,22 +237,23 @@ private final class AssistantController: NSObject, NSApplicationDelegate, NSMenu
         let selectionService = selectionService
         captureTask = Task { [weak self] in
             guard let self else { return }
-            // The clipboard supplies the text. A verified AX selection is only needed for Replace Selection.
-            async let selection = selectionService.readReplacementSelection(pid: pid)
+            async let capture = selectionService.capture(pid: pid)
             let input = await Clipboard.waitForCopy(from: pasteboard, since: beforeCopy, beforeSecondCopy: beforeSecondCopy) {
                 self.isCurrentCapture(version, from: pid) && self.hotKeys.keyPressCount == keyPressCount
             }
+            let selection = await capture
             guard self.isCurrentCapture(version, from: pid), self.hotKeys.keyPressCount == keyPressCount else { return }
-            switch input ?? .empty {
-            case .text(let text):
+            switch (selection, input ?? .empty) {
+            case (.empty, _):
+                self.openSession(source: "", selection: nil, location: location)
+            case (.selected(let original), .empty):
+                self.openSession(source: original.text, selection: original, location: location)
+            case (.selected(let original), .text(let text)) where original.text.utf16.elementsEqual(text.utf16):
+                self.openSession(source: text, selection: original, location: location)
+            case (_, .text(let text)):
                 self.openSession(source: text, selection: nil, location: location)
-                if let original = await selection,
-                   self.isCurrentCapture(version, from: pid), original.text.utf16.elementsEqual(text.utf16) {
-                    self.session?.selection = original
-                    if self.session?.stage == .preview { self.render() }
-                }
-            case .empty:
-                self.floatingPanel().showNotice("Select some text and try the toolbox shortcut again.", at: location)
+            case (.unknown, .empty):
+                self.openSession(source: "", selection: nil, location: location)
             }
         }
     }
@@ -320,24 +323,25 @@ private final class AssistantController: NSObject, NSApplicationDelegate, NSMenu
     }
 
     private func openSession(source: String, selection: TextSelection?, location: AssistantPanel.Location) {
-        guard !preferences.value.actions.isEmpty else {
-            let button = ActionButton("Open Settings") { [weak self] in self?.openSettings() }
-            floatingPanel().showNotice("Add an action in Settings to process text.", at: location, button: button)
+        session = Session(source: source, selection: selection, location: location)
+        let panel = floatingPanel()
+        if source.isEmpty {
+            panel.showPrompt(at: location, using: preferences.value.resultWindow ?? ResultWindowSettings()) { [weak self] in self?.askFollowUp($0) ?? false }
             return
         }
-        session = Session(source: source, selection: selection, location: location)
-        render()
+        let version = captureVersion
+        let choice = panel.showActions(preferences.value.actions, at: location)
+        guard version == captureVersion else { return }
+        switch choice {
+        case .askAI: render()
+        case .action(let action): startAction(action)
+        case nil: dismissPanel()
+        }
     }
 
     private func openTranslation(source: String, at location: AssistantPanel.Location) {
         session = Session(source: source, selection: nil, location: location)
         let action = preferences.value.actions.first { $0.kind == .translation } ?? TextAction.translationPreset
-        startAction(action)
-    }
-
-    private func chooseAction(_ id: UUID) {
-        guard session?.stage == .actions,
-              let action = preferences.value.actions.first(where: { $0.id == id }) else { return }
         startAction(action)
     }
 
@@ -378,7 +382,7 @@ private final class AssistantController: NSObject, NSApplicationDelegate, NSMenu
     }
 
     private func askFollowUp(_ text: String) -> Bool {
-        guard let current = session, current.stage == .preview, !current.content.text.isEmpty else { return false }
+        guard let current = session, current.stage == .preview, current.isChat || !current.content.text.isEmpty else { return false }
         let question = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !question.isEmpty else { return false }
         guard question.utf8.count <= ModelRequest.questionByteLimit else {
@@ -397,7 +401,7 @@ private final class AssistantController: NSObject, NSApplicationDelegate, NSMenu
         let question = current.followUps[index].question
         session?.followUps[index] = FollowUpTurn(question: question)
         session?.stage = .replying
-        runGeneration(.followUp(source: current.source, result: current.content.text,
+        runGeneration(.followUp(source: current.source, result: current.isChat ? nil : current.content.text,
                                 history: Array(current.followUps.dropLast()), question: question))
     }
 
@@ -469,7 +473,7 @@ private final class AssistantController: NSObject, NSApplicationDelegate, NSMenu
     }
 
     private func copyResult() {
-        guard session?.stage == .preview, let text = session?.content.text, !text.isEmpty else { return }
+        guard session?.stage == .preview, let text = session?.copyText, !text.isEmpty else { return }
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         if pasteboard.setString(text, forType: .string) {
@@ -514,15 +518,6 @@ private final class AssistantController: NSObject, NSApplicationDelegate, NSMenu
         guard let current = session else { return }
         let panel = floatingPanel()
         switch current.stage {
-        case .actions:
-            let version = captureVersion
-            let chosenAction = panel.showActions(preferences.value.actions, at: current.location)
-            guard captureVersion == version else { return }
-            if let chosenAction {
-                chooseAction(chosenAction)
-            } else {
-                dismissPanel()
-            }
         case .chooseLanguage:
             panel.showLanguageChoice(at: current.location) {
                 [weak self] in self?.chooseLanguage($0)
@@ -538,16 +533,18 @@ private final class AssistantController: NSObject, NSApplicationDelegate, NSMenu
                 generationButton = ActionButton(symbol: "arrow.clockwise", label: "Retry reply") { [weak self] in
                     self?.generateFollowUp()
                 }
-            } else if current.stage == .preview, current.followUps.isEmpty, !current.complete {
+            } else if current.stage == .preview, current.followUps.isEmpty, !current.isChat, !current.complete {
                 generationButton = ActionButton(symbol: "arrow.clockwise", label: "Retry") { [weak self] in self?.generate() }
             } else {
                 generationButton = nil
             }
-            let canCopy = current.stage == .preview && !current.content.text.isEmpty
+            let canCopy = current.stage == .preview && !current.copyText.isEmpty
+            let canAsk = current.stage == .preview && (current.isChat || canCopy)
             let canReplace = current.stage == .preview && current.complete && current.allowReplacement
                 && current.selection != nil && !demo
             panel.showResult(AssistantPanel.Result(
-                title: current.action?.kind == .translation ? "Translation" : current.action?.name ?? "",
+                title: current.action?.kind == .translation ? "Translation" : current.action?.name ?? "New Chat",
+                chatSource: current.isChat ? current.source : nil,
                 language: current.target,
                 content: current.content,
                 followUps: current.followUps,
@@ -558,7 +555,7 @@ private final class AssistantController: NSObject, NSApplicationDelegate, NSMenu
                 copy: canCopy ? { [weak self] in self?.copyResult() } : nil,
                 replace: canReplace ? { [weak self] in self?.replaceSelection() } : nil,
                 swap: current.target == nil ? nil : { [weak self] in self?.swapLanguages() },
-                ask: canCopy ? { [weak self] in self?.askFollowUp($0) ?? false } : nil
+                ask: canAsk ? { [weak self] in self?.askFollowUp($0) ?? false } : nil
             ), at: current.location, using: preferences.value.resultWindow ?? ResultWindowSettings())
         }
     }

@@ -143,15 +143,14 @@ struct Preferences: Codable {
     var model = ModelConfiguration()
     var toolboxShortcut: ToolboxShortcut?
     var resultWindow: ResultWindowSettings?
-    private var modelDefaultsMigrated: Bool? = true
+    private var migratedToLlamaCpp: Bool? = true
 
     mutating func migrateModelDefaults() -> Bool {
-        guard modelDefaultsMigrated != true else { return false }
-        if model.modelName == ModelConfiguration.previousDefaultIdentifier,
-           model.baseAddress == ModelConfiguration().baseAddress {
-            model.identifier = ModelConfiguration.defaultIdentifier
+        guard migratedToLlamaCpp != true else { return false }
+        if let url = try? model.endpoint("models"), url.port == 11434, url.path == "/v1/models" {
+            model = ModelConfiguration(thinkingEnabled: model.thinkingEnabled)
         }
-        modelDefaultsMigrated = true
+        migratedToLlamaCpp = true
         return true
     }
 

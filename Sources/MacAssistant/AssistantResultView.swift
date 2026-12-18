@@ -4,7 +4,7 @@ import QuartzCore
 @MainActor
 final class AssistantResultView: NSVisualEffectView {
     private enum Row: Int {
-        case header, answer, thinkingHeader, thinkingText, replyWaiting, notice, footer
+        case header, quote, answer, thinkingHeader, thinkingText, replyWaiting, notice, footer
     }
 
     private let heading = NSTextField(labelWithString: "")
@@ -12,13 +12,21 @@ final class AssistantResultView: NSVisualEffectView {
     private let generationControls = NSStackView()
     private let body = NSView()
     private let waiting = ResultWaitingView()
-    private let replyWaiting = ResultWaitingView(label: "Preparing reply", minimumLines: 2)
+    private let replyWaiting = ResultWaitingView(label: "Preparing reply", dots: true)
     private let thinkingBox = NSBox()
     private let thinking = StreamingTextView(fontSize: 13, color: .secondaryLabelColor, inset: 9)
     private let answer = StreamingTextView(fontSize: 16, color: .labelColor, inset: 0, markdown: true)
     private let closeButton: ActionButton
-    private let composer = FollowUpComposer()
-
+    static let sideInset: CGFloat = 12
+    static let bottomInset: CGFloat = 11
+    private let composer: FollowUpComposer
+    private let viewport = NSView()
+    private var expansion: Task<Void, Never>?
+    private lazy var gridHeight = grid.heightAnchor.constraint(equalToConstant: 0)
+    private lazy var gridStart = grid.topAnchor.constraint(equalTo: viewport.topAnchor)
+    private lazy var gridEnd = grid.bottomAnchor.constraint(equalTo: viewport.bottomAnchor)
+    private let quoteBox = NSBox()
+    private let quoteText = NSTextView()
     private lazy var swapButton = ActionButton(symbol: "arrow.left.arrow.right", label: "Swap languages") {
         [weak self] in self?.swapAction?()
     }
@@ -28,9 +36,12 @@ final class AssistantResultView: NSVisualEffectView {
     private lazy var replaceButton = ActionButton("Replace Selection") { [weak self] in self?.replaceAction?() }
     private lazy var disclosure = ActionButton("Model thinking") { [weak self] in self?.toggleThinking() }
     private lazy var grid = makeGrid()
-    private lazy var gridBottom = grid.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -18)
-    private lazy var gridAboveComposer = grid.bottomAnchor.constraint(equalTo: composer.topAnchor, constant: -9)
-    private lazy var replyWaitingHeight = replyWaiting.heightAnchor.constraint(equalTo: body.heightAnchor, multiplier: 0.7)
+    private lazy var leftEdge = viewport.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Self.sideInset)
+    private lazy var rightEdge = viewport.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -Self.sideInset)
+    private lazy var topEdge = viewport.topAnchor.constraint(equalTo: topAnchor, constant: 16)
+    private lazy var inputBottom = composer.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -Self.bottomInset)
+    private lazy var gridBottom = viewport.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -Self.bottomInset)
+    private lazy var gridAboveComposer = viewport.bottomAnchor.constraint(equalTo: composer.topAnchor, constant: -9)
     private lazy var thinkingHeight = thinkingBox.heightAnchor.constraint(equalToConstant: 102)
     private lazy var minimumThinkingHeight = thinkingBox.heightAnchor.constraint(greaterThanOrEqualToConstant: 30)
     private var swapAction: (() -> Void)?
@@ -45,14 +56,15 @@ final class AssistantResultView: NSVisualEffectView {
     private var replying = false
     private var displayedTurnCount = 0
 
-    init(glassFraction: CGFloat, dismiss: @escaping () -> Void) {
+    init(glassFraction: CGFloat, composer: FollowUpComposer? = nil, dismiss: @escaping () -> Void) {
+        self.composer = composer ?? FollowUpComposer()
         closeButton = ActionButton(symbol: "xmark", label: "Close (Esc)", action: dismiss)
         super.init(frame: .zero)
         material = .popover
         blendingMode = .behindWindow
         state = .active
         wantsLayer = true
-        layer?.cornerRadius = 22
+        layer?.cornerRadius = 27
         layer?.cornerCurve = .continuous
         layer?.masksToBounds = true
         layer?.borderWidth = 1
@@ -90,32 +102,166 @@ final class AssistantResultView: NSVisualEffectView {
         tint.fillColor = .windowBackgroundColor
         tint.alphaValue = 1 - glassFraction
         replyWaiting.setContentHuggingPriority(.fittingSizeCompression, for: .vertical)
-        replyWaitingHeight.priority = .defaultLow
         pin(tint, in: self)
         pin(answer, in: body)
         pin(waiting, in: body)
-        addSubview(grid)
-        addSubview(composer)
+        configureQuote()
+        viewport.wantsLayer = true
+        viewport.layer?.masksToBounds = true
+        viewport.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(viewport)
+        viewport.addSubview(grid)
+        addSubview(self.composer)
+        let composer = self.composer
         grid.translatesAutoresizingMaskIntoConstraints = false
         composer.translatesAutoresizingMaskIntoConstraints = false
         composer.isHidden = true
         NSLayoutConstraint.activate([
-            grid.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 20),
-            grid.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -20),
-            grid.topAnchor.constraint(equalTo: topAnchor, constant: 16),
+            leftEdge,
+            rightEdge,
+            topEdge,
             gridBottom,
-            composer.leadingAnchor.constraint(equalTo: grid.leadingAnchor),
-            composer.trailingAnchor.constraint(equalTo: grid.trailingAnchor),
-            composer.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -18),
+            grid.leadingAnchor.constraint(equalTo: viewport.leadingAnchor),
+            grid.trailingAnchor.constraint(equalTo: viewport.trailingAnchor),
+            gridStart,
+            gridEnd,
+            composer.leadingAnchor.constraint(equalTo: viewport.leadingAnchor),
+            composer.trailingAnchor.constraint(equalTo: viewport.trailingAnchor),
+            inputBottom,
         ])
     }
 
     required init?(coder: NSCoder) { fatalError("Use init(glassFraction:dismiss:)") }
 
+    func expand(from start: CGRect, toHeight finalHeight: CGFloat) {
+        guard let window else { return }
+        maskImage = AssistantPanel.roundedMask(radius: 27)
+        // Grow the margins with the window so the editor never moves in screen coordinates.
+        let top = topEdge.constant
+        let gap = -gridAboveComposer.constant
+        let travel = finalHeight - FollowUpComposer.promptHeight - Self.bottomInset - top - gap
+        let header = grid.cell(atColumnIndex: 0, rowIndex: Row.header.rawValue).contentView
+        // Reveal the question first, then make room for the header as it fades in.
+        let headerSpace = grid.row(at: Row.header.rawValue).height + grid.rowSpacing
+        gridStart.constant = -headerSpace
+        header?.alphaValue = 0
+        let draftExtra = max(0, start.height - FollowUpComposer.promptHeight)
+        gridEnd.isActive = false
+        gridHeight.constant = travel
+        gridHeight.isActive = true
+        leftEdge.constant = 0
+        rightEdge.constant = 0
+        inputBottom.constant = 0
+        topEdge.constant = 0
+        gridAboveComposer.constant = 0
+        layoutSubtreeIfNeeded()
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        expansion = Task { @MainActor [weak self, weak window] in
+            var previous = CACurrentMediaTime()
+            var elapsed: TimeInterval = 0
+            while !Task.isCancelled, let self, let window, window.contentView === self {
+                // A delayed first draw should not skip the entire transition.
+                let now = CACurrentMediaTime()
+                elapsed += min(now - previous, 1.0 / 30)
+                previous = now
+                let t = reduceMotion ? 1 : min(1, elapsed / 0.46)
+                // Critically damped lift with a long, non-overshooting finish.
+                let progress = (1 - (1 + 7 * t) * exp(-7 * t)) / (1 - 8 * exp(-7.0))
+                let side = round(Self.sideInset * progress)
+                let bottom = round(Self.bottomInset * progress)
+                self.gridStart.constant = -round(headerSpace * (1 - progress))
+                self.leftEdge.constant = side
+                self.rightEdge.constant = -side
+                self.inputBottom.constant = -bottom
+                self.topEdge.constant = round(top * progress)
+                self.gridAboveComposer.constant = -round(gap * progress)
+                let height = FollowUpComposer.promptHeight + bottom + self.topEdge.constant
+                    - self.gridAboveComposer.constant + round(draftExtra + (travel - draftExtra) * progress)
+                let frame = CGRect(x: start.minX - side, y: start.minY - bottom,
+                                   width: start.width + 2 * side, height: height)
+                header?.alphaValue =
+                    min(1, max(0, (t - 0.58) / 0.36))
+                window.setFrame(frame, display: false)
+                self.layoutSubtreeIfNeeded()
+                if t >= 1 {
+                    self.gridHeight.isActive = false
+                    self.gridEnd.isActive = true
+                    window.contentMinSize = CGSize(width: ResultWindowSettings.minimumWidth,
+                                                   height: ResultWindowSettings.minimumHeight)
+                    window.invalidateShadow()
+                    self.expansion = nil
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(8))
+            }
+        }
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil {
+            expansion?.cancel()
+            expansion = nil
+        }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    func focusComposer() { composer.focus() }
+
+    private func configureQuote() {
+        quoteBox.boxType = .custom
+        quoteBox.borderWidth = 0
+        quoteBox.cornerRadius = 12
+        quoteBox.fillColor = NSColor.controlAccentColor.withAlphaComponent(0.075)
+        quoteBox.contentViewMargins = .zero
+        let content = NSView()
+        quoteBox.contentView = content
+        let mark = NSImageView()
+        mark.image = NSImage(systemSymbolName: "quote.opening", accessibilityDescription: "Quoted text")
+        mark.contentTintColor = .controlAccentColor
+        let scroll = NSScrollView()
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.scrollerStyle = .overlay
+        quoteText.isEditable = false
+        quoteText.drawsBackground = false
+        quoteText.font = .systemFont(ofSize: 14)
+        quoteText.textColor = .secondaryLabelColor
+        quoteText.autoresizingMask = [.width]
+        quoteText.isVerticallyResizable = true
+        quoteText.textContainer?.widthTracksTextView = true
+        quoteText.setAccessibilityLabel("Selected text")
+        scroll.documentView = quoteText
+        for view in [mark, scroll] as [NSView] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            content.addSubview(view)
+        }
+        NSLayoutConstraint.activate([
+            mark.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
+            mark.topAnchor.constraint(equalTo: content.topAnchor, constant: 11),
+            mark.widthAnchor.constraint(equalToConstant: 16),
+            scroll.leadingAnchor.constraint(equalTo: mark.trailingAnchor, constant: 4),
+            scroll.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -10),
+            scroll.topAnchor.constraint(equalTo: content.topAnchor, constant: 9),
+            scroll.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -9),
+        ])
+    }
+
     func animateAppearance() { fadeIn(self) }
 
     func show(_ result: AssistantPanel.Result) {
-        heading.stringValue = result.title
+        let quote = result.chatSource ?? ""
+        let firstMessage = result.chatSource != nil && result.followUps.isEmpty
+        heading.stringValue = result.chatSource != nil && !firstMessage ? "Chat" : result.title
+        let quoteRow = grid.row(at: Row.quote.rawValue)
+        quoteRow.isHidden = quote.isEmpty
+        if !quote.isEmpty {
+            quoteRow.height = firstMessage ? 84 : 54
+            if quoteText.string != quote {
+                quoteText.string = quote
+                quoteText.scrollToBeginningOfDocument(nil)
+            }
+        }
         answer.documentView?.setAccessibilityLabel(result.title)
         swapAction = result.swap
         swapButton.isHidden = result.swap == nil
@@ -140,7 +286,8 @@ final class AssistantResultView: NSVisualEffectView {
                 gridAboveComposer.isActive = true
             }
         }
-        composer.configure(ask: result.ask, reset: generating && !replying)
+        let placeholder = firstMessage && !quote.isEmpty ? "Ask about the selection…" : "Send a message"
+        composer.configure(ask: result.ask, reset: generating && !replying, placeholder: placeholder)
 
         for button in generationControls.arrangedSubviews {
             generationControls.removeArrangedSubview(button)
@@ -160,7 +307,7 @@ final class AssistantResultView: NSVisualEffectView {
         thinking.setText(active.thinking, streaming: generating && showingThinking && isThinking)
         answer.setText(content.text, followUps: followUps, streaming: generating)
         hasActiveAnswer = answer.hasVisibleResponse
-        hasAnswer = followUps.isEmpty ? hasActiveAnswer : content.text.rangeOfCharacter(from: visibleCharacter) != nil
+        hasAnswer = !followUps.isEmpty || hasActiveAnswer
         hasThinking = active.thinkingWasTruncated || thinking.hasVisibleResponse
         updateContentLayout()
         let title = generating && !hasActiveAnswer ? "Thinking…" : "Model thinking"
@@ -217,7 +364,6 @@ final class AssistantResultView: NSVisualEffectView {
         let replyWaitingRow = grid.row(at: Row.replyWaiting.rawValue)
         if replyWaitingRow.isHidden == isWaitingForReply {
             replyWaitingRow.isHidden = !isWaitingForReply
-            replyWaitingHeight.isActive = isWaitingForReply
         }
         if answer.isHidden != isWaiting { answer.isHidden = isWaiting }
         let answerRow = grid.row(at: Row.answer.rawValue)
@@ -247,10 +393,13 @@ final class AssistantResultView: NSVisualEffectView {
         let header = Self.makeRow([heading, NSView(), generationControls, swapButton, copyButton, closeButton])
         let footer = Self.makeRow([NSView(), replaceButton])
         let layout = NSGridView(views: [
-            [header], [body], [disclosure], [thinkingBox], [replyWaiting], [noticeLabel], [footer],
+            [header], [quoteBox], [body], [disclosure], [thinkingBox], [replyWaiting], [noticeLabel], [footer],
         ])
         layout.column(at: 0).xPlacement = .fill
         layout.row(at: Row.header.rawValue).height = 32
+        layout.row(at: Row.replyWaiting.rawValue).height = 20
+        layout.row(at: Row.replyWaiting.rawValue).yPlacement = .fill
+        layout.row(at: Row.quote.rawValue).yPlacement = .fill
         layout.row(at: Row.thinkingText.rawValue).yPlacement = .fill
         layout.row(at: Row.answer.rawValue).yPlacement = .fill
         layout.row(at: Row.replyWaiting.rawValue).yPlacement = .fill
@@ -294,7 +443,7 @@ final class AssistantResultView: NSVisualEffectView {
 
 @MainActor
 private final class StreamingTextView: NSScrollView {
-    private let textView = NSTextView(usingTextLayoutManager: false)
+    private let textView = TranscriptTextView(usingTextLayoutManager: false)
     private let textLayout: StreamingLayoutManager
     private let textAttributes: [NSAttributedString.Key: Any]
     private let renderer: MarkdownRenderer?
@@ -318,6 +467,7 @@ private final class StreamingTextView: NSScrollView {
         drawsBackground = false
         hasVerticalScroller = true
         autohidesScrollers = true
+        scrollerStyle = .overlay
         wantsLayer = true
         setContentHuggingPriority(.defaultLow, for: .vertical)
         textView.isEditable = false
@@ -328,7 +478,9 @@ private final class StreamingTextView: NSScrollView {
         textView.drawsBackground = false
         textView.font = font
         textView.textColor = color
-        textView.textContainerInset = NSSize(width: inset, height: 5)
+        // TextKit ignores paragraphSpacingBefore at the start of a document.
+        let verticalInset = markdown ? TranscriptLayoutManager.verticalPadding + 5 : 5
+        textView.textContainerInset = NSSize(width: inset, height: verticalInset)
         textView.autoresizingMask = [.width]
         textView.isHorizontallyResizable = false
         textView.isVerticallyResizable = true
@@ -338,6 +490,8 @@ private final class StreamingTextView: NSScrollView {
         textView.textContainer?.lineFragmentPadding = 0
         textView.textContainer?.replaceLayoutManager(textLayout)
         documentView = textView
+        NotificationCenter.default.addObserver(self, selector: #selector(updateReadingPosition),
+            name: NSScrollView.didLiveScrollNotification, object: self)
     }
 
     required init?(coder: NSCoder) { fatalError("Use init(fontSize:color:inset:markdown:)") }
@@ -352,9 +506,15 @@ private final class StreamingTextView: NSScrollView {
         guard changed || wasStreaming != streaming else { return }
 
         let follow = isFollowingOutput
+        let readingPosition = contentView.bounds.origin
         var revealFrom = textLayout.revealedLength
         if changed {
-            if self.followUps.count != followUps.count { finishFading() }
+            if self.followUps.count != followUps.count {
+                finishFading()
+                if followUps.count > self.followUps.count, let layout = textLayout as? TranscriptLayoutManager {
+                    layout.revealQuestion(followUps.count - 1, in: textView)
+                }
+            }
             source = text
             self.followUps = followUps
             let rendered = renderText(text, followUps: followUps)
@@ -379,7 +539,12 @@ private final class StreamingTextView: NSScrollView {
         } else {
             finishFading()
         }
-        if follow, textView.selectedRange().length == 0 { scrollToEnd() }
+        if follow {
+            scrollToEnd()
+        } else if contentView.bounds.origin != readingPosition {
+            contentView.scroll(to: readingPosition)
+            reflectScrolledClipView(contentView)
+        }
     }
 
     var hasVisibleResponse: Bool {
@@ -390,9 +555,21 @@ private final class StreamingTextView: NSScrollView {
                                                               options: [], range: range).location != NSNotFound
     }
 
+    private var readingHistory = false
+
+    override func scrollWheel(with event: NSEvent) {
+        super.scrollWheel(with: event)
+        updateReadingPosition()
+    }
+
+    @objc private func updateReadingPosition() {
+        readingHistory = contentView.bounds.maxY < textView.bounds.maxY - 2
+    }
+
     var isFollowingOutput: Bool {
+        guard !readingHistory else { return false }
         let length = textView.textStorage?.length ?? 0
-        let bottomTolerance: CGFloat = textLayout.revealedLength < length ? 36 : 12
+        let bottomTolerance: CGFloat = textLayout.revealedLength < length ? 24 : 3
         return textView.selectedRange().length == 0
             && (textLayout.revealedLength == 0 || contentView.bounds.maxY >= textView.bounds.maxY - bottomTolerance)
     }
@@ -415,10 +592,11 @@ private final class StreamingTextView: NSScrollView {
 
     private var transcriptWidth: CGFloat {
         let width = contentSize.width
-        return width > 0 ? width : CGFloat(ResultWindowSettings.minimumWidth - 40)
+        return width > 0 ? width : CGFloat(ResultWindowSettings.minimumWidth - Int(2 * AssistantResultView.sideInset))
     }
 
     func scrollToEnd() {
+        readingHistory = false
         let end = textLayout.revealedLength
         if end == textView.textStorage?.length {
             textView.scrollRangeToVisible(NSRange(location: end, length: 0))
@@ -450,12 +628,11 @@ private final class StreamingTextView: NSScrollView {
         ]
         for (index, turn) in followUps.enumerated() {
             if index == replyRenderers.count { replyRenderers.append(renderer.separateDocument()) }
-            if !transcript.string.hasSuffix("\n") {
+            if transcript.length > 0, !transcript.string.hasSuffix("\n") {
                 transcript.append(NSAttributedString(string: "\n", attributes: textAttributes))
             }
             transcript.append(transcriptLayout.formatQuestion(turn.question, index: index, availableWidth: transcriptWidth))
             if !turn.content.text.isEmpty {
-                transcript.append(NSAttributedString(string: "Reply\n", attributes: speakerAttributes))
                 if index == followUps.count - 1 { responseStart = transcript.length }
                 transcript.append(replyRenderers[index].render(turn.content.text))
             } else if index == followUps.count - 1 {

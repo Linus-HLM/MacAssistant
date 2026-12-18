@@ -1,11 +1,29 @@
 import AppKit
+import QuartzCore
+
+// TextKit clips layout-manager background drawing to the text container.
+// Paint in view coordinates so the first bubble can extend into the text inset.
+@MainActor
+final class TranscriptTextView: NSTextView {
+    override func draw(_ dirtyRect: NSRect) {
+        if let layout = layoutManager as? TranscriptLayoutManager, let container = textContainer {
+            let origin = textContainerOrigin
+            let area = dirtyRect.offsetBy(dx: -origin.x, dy: -origin.y)
+                .insetBy(dx: 0, dy: -TranscriptLayoutManager.verticalPadding)
+            let glyphs = layout.glyphRange(forBoundingRect: area, in: container)
+            layout.drawQuestions(forGlyphRange: glyphs, at: origin)
+        }
+        super.draw(dirtyRect)
+    }
+}
 
 @MainActor
 final class TranscriptLayoutManager: StreamingLayoutManager {
     static let question = NSAttributedString.Key("MacAssistant.FollowUpQuestion")
     private let questionFont: NSFont
-    private static let horizontalPadding: CGFloat = 12
-    private static let verticalPadding: CGFloat = 7
+    private static let horizontalPadding: CGFloat = 16
+    static let verticalPadding: CGFloat = 8
+    static let messageBlue = NSColor(srgbRed: 0.45, green: 0.58, blue: 0.73, alpha: 1)
 
     init(bodyFont: NSFont) {
         questionFont = bodyFont
@@ -16,7 +34,7 @@ final class TranscriptLayoutManager: StreamingLayoutManager {
 
     func formatQuestion(_ question: String, index: Int, availableWidth: CGFloat) -> NSAttributedString {
         let message = NSMutableAttributedString(string: question + "\n", attributes: [
-            .font: questionFont, .foregroundColor: NSColor.labelColor, Self.question: index,
+            .font: questionFont, .foregroundColor: NSColor.white, Self.question: index,
         ])
         applyQuestionStyle(in: message, range: NSRange(location: 0, length: message.length), width: availableWidth)
         return message
@@ -32,12 +50,54 @@ final class TranscriptLayoutManager: StreamingLayoutManager {
         textStorage.endEditing()
     }
 
-    override func drawBackground(forGlyphRange glyphsToShow: NSRange, at origin: NSPoint) {
+    private var arriving: (index: Int, progress: CGFloat)?
+    private var arrival: Task<Void, Never>?
+
+    func revealQuestion(_ index: Int, in view: NSTextView) {
+        arrival?.cancel()
+        arriving = nil
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        arriving = (index, 0)
+        arrival = Task { @MainActor [weak self, weak view] in
+            let start = CACurrentMediaTime()
+            while !Task.isCancelled, let self, let view, view.window != nil {
+                let t = min(1, (CACurrentMediaTime() - start) / 0.30)
+                self.arriving = t < 1 ? (index, 1 - pow(1 - t, 3)) : nil
+                view.setNeedsDisplay(view.visibleRect)
+                if t >= 1 { break }
+                try? await Task.sleep(for: .milliseconds(12))
+            }
+        }
+    }
+
+    // Draw text and fill with the same transform, without a second floating view.
+    private func withArrival(_ index: Any?, draw: () -> Void) {
+        guard let arriving, index as? Int == arriving.index,
+              let context = NSGraphicsContext.current?.cgContext else { return draw() }
+        context.saveGState()
+        context.translateBy(x: 0, y: 12 * (1 - arriving.progress))
+        context.setAlpha(arriving.progress)
+        draw()
+        context.restoreGState()
+    }
+
+    override func drawGlyphs(forGlyphRange glyphs: NSRange, at origin: NSPoint) {
+        guard arriving != nil, let textStorage, glyphs.length > 0 else {
+            return super.drawGlyphs(forGlyphRange: glyphs, at: origin)
+        }
+        let visible = characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
+        textStorage.enumerateAttribute(Self.question, in: visible) { index, range, _ in
+            let run = NSIntersectionRange(glyphs, glyphRange(forCharacterRange: range, actualCharacterRange: nil))
+            withArrival(index) { super.drawGlyphs(forGlyphRange: run, at: origin) }
+        }
+    }
+
+    func drawQuestions(forGlyphRange glyphsToShow: NSRange, at origin: NSPoint) {
         if let textStorage, let container = textContainers.first, glyphsToShow.length > 0 {
             let visible = characterRange(forGlyphRange: glyphsToShow, actualGlyphRange: nil)
             let allText = NSRange(location: 0, length: textStorage.length)
             NSGraphicsContext.saveGraphicsState()
-            NSColor.labelColor.withAlphaComponent(0.09).setFill()
+            Self.messageBlue.setFill()
             textStorage.enumerateAttribute(Self.question, in: visible) { index, visibleRange, _ in
                 guard index != nil else { return }
                 var range = NSRange()
@@ -51,11 +111,13 @@ final class TranscriptLayoutManager: StreamingLayoutManager {
                 let rect = NSRect(x: origin.x + left, y: origin.y + first.minY - Self.verticalPadding,
                                   width: container.containerSize.width - left,
                                   height: last.maxY - first.minY + 2 * Self.verticalPadding)
-                NSBezierPath(roundedRect: rect, xRadius: 13, yRadius: 13).fill()
+                let radius = min(rect.height / 2, 21)
+                withArrival(index) {
+                    NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
+                }
             }
             NSGraphicsContext.restoreGraphicsState()
         }
-        super.drawBackground(forGlyphRange: glyphsToShow, at: origin)
     }
 
     private func applyQuestionStyle(in text: NSMutableAttributedString, range: NSRange, width: CGFloat) {
@@ -74,9 +136,9 @@ final class TranscriptLayoutManager: StreamingLayoutManager {
         let first = string.paragraphRange(for: NSRange(location: range.location, length: 0))
         let last = string.paragraphRange(for: NSRange(location: NSMaxRange(range) - 1, length: 0))
         text.addAttribute(.paragraphStyle, value: style.copy(), range: range)
-        style.paragraphSpacing = 10
+        style.paragraphSpacing = 23
         text.addAttribute(.paragraphStyle, value: style.copy(), range: last)
-        style.paragraphSpacingBefore = 19
+        style.paragraphSpacingBefore = 24
         if first != last { style.paragraphSpacing = 0 }
         text.addAttribute(.paragraphStyle, value: style.copy(), range: first)
     }

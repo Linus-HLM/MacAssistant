@@ -24,18 +24,28 @@ actor SelectionService {
         return element
     }()
 
-    func readReplacementSelection(pid: pid_t) -> TextSelection? {
-        guard !Task.isCancelled, AXIsProcessTrusted(), activePID() == pid else { return nil }
+    enum Capture: Sendable {
+        case empty
+        case selected(TextSelection)
+        case unknown
+    }
+
+    func capture(pid: pid_t) -> Capture {
+        guard !Task.isCancelled, AXIsProcessTrusted(), activePID() == pid else { return .unknown }
         let app = AXUIElementCreateApplication(pid)
         guard let focused = elementAttribute(app, kAXFocusedUIElementAttribute)
-                ?? elementAttribute(system, kAXFocusedUIElementAttribute), !isSecure(focused),
-              canSetSelectedText(focused), hasSingleSelection(focused) else { return nil }
+                ?? elementAttribute(system, kAXFocusedUIElementAttribute) else { return .unknown }
+        guard !isSecure(focused) else { return .empty }
         var owner: pid_t = 0
         guard AXUIElementGetPid(focused, &owner) == .success, owner == pid,
-              let window = elementAttribute(app, kAXFocusedWindowAttribute),
-              let range = selectedRange(focused),
-              case .text(let text) = TextInput(selectedText(focused, range: range)) else { return nil }
-        return TextSelection(text: text, pid: pid, element: focused, window: window, range: range)
+              hasSingleSelection(focused), let range = selectedRange(focused) else { return .unknown }
+        // Editors can copy the current line even when the caret has no selection.
+        guard range.length > 0 else {
+            return canSetSelectedText(focused) ? .empty : .unknown
+        }
+        guard canSetSelectedText(focused), let window = elementAttribute(app, kAXFocusedWindowAttribute),
+              case .text(let text) = TextInput(selectedText(focused, range: range)) else { return .unknown }
+        return .selected(TextSelection(text: text, pid: pid, element: focused, window: window, range: range))
     }
 
     func replace(_ selection: TextSelection, with text: String) -> SelectionWrite {
@@ -66,7 +76,7 @@ actor SelectionService {
               CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
         var range = CFRange()
         guard AXValueGetValue(value as! AXValue, .cfRange, &range),
-              range.location >= 0, range.length > 0, range.location <= Int.max - range.length else { return nil }
+              range.location >= 0, range.length >= 0, range.location <= Int.max - range.length else { return nil }
         return range
     }
 

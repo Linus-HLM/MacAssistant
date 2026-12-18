@@ -28,7 +28,7 @@ enum Clipboard {
     ) async -> TextInput? {
         let clock = ContinuousClock()
         let start = clock.now
-        let deadline = start + .milliseconds(1_200)
+        let deadline = start + .milliseconds(beforeSecondCopy == nil ? 1_200 : 280)
         let secondCopyGrace = start + .milliseconds(200)
         var observedCount = originalCount
         var stableAfter = start

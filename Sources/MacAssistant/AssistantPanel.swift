@@ -1,4 +1,5 @@
 import AppKit
+import QuartzCore
 
 @MainActor
 final class ActionButton: NSButton {
@@ -54,6 +55,7 @@ final class AssistantPanel: NSObject, NSWindowDelegate {
 
     struct Result {
         let title: String
+        let chatSource: String?
         let language: TranslationLanguage?
         let content: ModelContent
         let followUps: [FollowUpTurn]
@@ -71,7 +73,13 @@ final class AssistantPanel: NSObject, NSWindowDelegate {
     private let dismissAction: () -> Void
     private var resultView: AssistantResultView?
     private var actionsMenu: NSMenu?
-    private var selectedAction: UUID?
+    enum Choice {
+        case action(TextAction)
+        case askAI
+    }
+
+    private var selectedAction: Choice?
+    private var prompt: FollowUpComposer?
 
     var isShowingActions: Bool { actionsMenu != nil }
 
@@ -100,18 +108,24 @@ final class AssistantPanel: NSObject, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) { dismissAction() }
 
-    func showActions(_ actions: [TextAction], at location: Location) -> UUID? {
-        guard actionsMenu == nil, !actions.isEmpty else { return nil }
+    func showActions(_ actions: [TextAction], at location: Location) -> Choice? {
+        guard actionsMenu == nil else { return nil }
         let menu = NSMenu()
         menu.autoenablesItems = false
         for action in actions {
             let item = NSMenuItem(title: action.name, action: #selector(selectAction(_:)), keyEquivalent: "")
             item.target = self
-            item.representedObject = action.id
+            item.representedObject = Choice.action(action)
             item.image = NSImage(systemSymbolName: action.symbolName, accessibilityDescription: nil)
             menu.addItem(item)
         }
 
+        if !actions.isEmpty { menu.addItem(.separator()) }
+        let ask = NSMenuItem(title: "Ask AI", action: #selector(selectAction(_:)), keyEquivalent: "")
+        ask.target = self
+        ask.image = NSImage(systemSymbolName: "bubble.left.and.sparkles", accessibilityDescription: nil)
+        ask.representedObject = Choice.askAI
+        menu.addItem(ask)
         actionsMenu = menu
         defer {
             actionsMenu = nil
@@ -120,6 +134,105 @@ final class AssistantPanel: NSObject, NSWindowDelegate {
         let point = NSPoint(x: location.anchor.minX, y: location.anchor.minY - 3)
         guard menu.popUp(positioning: nil, at: point, in: nil) else { return nil }
         return selectedAction
+    }
+
+    func showPrompt(at location: Location, using settings: ResultWindowSettings,
+                    ask: @escaping (String) -> Bool) {
+        let field = FollowUpComposer()
+        prompt = field
+        let screen = visibleFrame(at: location, topLeft: nil)
+        let width = min(settings.contentSize.width, screen.width) - 2 * AssistantResultView.sideInset
+        let height = FollowUpComposer.promptHeight
+        let glass = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: width, height: height))
+        glass.material = .popover
+        glass.blendingMode = .behindWindow
+        glass.state = .active
+        glass.maskImage = Self.roundedMask(radius: height / 2)
+        field.frame = glass.bounds
+        field.autoresizingMask = [.width, .height]
+        glass.addSubview(field)
+        field.heightChanged = { [weak self, weak field] height in
+            guard let self, let field, self.prompt === field else { return }
+            var frame = self.window.frame
+            frame.size.height = height
+            let visible = self.screen(at: frame).insetBy(dx: 7, dy: 7)
+            frame.origin.y = max(visible.minY, min(frame.minY, visible.maxY - height))
+            self.window.setFrame(frame, display: true)
+            self.window.invalidateShadow()
+        }
+        field.configure(ask: { [weak self, weak field] question in
+            guard let self, let field, self.prompt === field else { return false }
+            guard question.utf8.count <= ModelRequest.questionByteLimit else {
+                let warning = NSTextField(labelWithString: "The question is too long. Shorten it and try again.")
+                warning.font = .systemFont(ofSize: 13)
+                warning.sizeToFit()
+                let controller = NSViewController()
+                controller.view = warning
+                let popover = NSPopover()
+                popover.behavior = .transient
+                popover.contentViewController = controller
+                popover.show(relativeTo: field.bounds, of: field, preferredEdge: .maxY)
+                return false
+            }
+            return ask(question)
+        }, reset: false, placeholder: "Send a message")
+        window.contentMinSize = .zero
+        window.styleMask = [.borderless, .nonactivatingPanel]
+        window.title = "Ask AI"
+        window.backgroundColor = .clear
+        window.isOpaque = false
+        window.isMovableByWindowBackground = false
+        let origin = CGPoint(x: round(screen.midX - width / 2),
+                             y: round(screen.minY + (screen.height - height) * 0.30))
+        window.setFrame(CGRect(origin: origin, size: glass.frame.size), display: false)
+        window.contentView = glass
+        window.invalidateShadow()
+        window.makeKeyAndOrderFront(nil)
+        field.focus()
+    }
+
+    static func roundedMask(radius: CGFloat) -> NSImage {
+        let side = 2 * radius + 1
+        let mask = NSImage(size: NSSize(width: side, height: side), flipped: false) { rect in
+            NSColor.white.setFill()
+            NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
+            return true
+        }
+        mask.capInsets = NSEdgeInsets(top: radius, left: radius, bottom: radius, right: radius)
+        mask.resizingMode = .stretch
+        return mask
+    }
+
+    func windowDidMove(_ notification: Notification) {
+        guard prompt != nil else { return }
+        // Reserve enough space above the capsule for a usable conversation after dragging.
+        let frame = window.frame
+        let screen = screen(at: frame).insetBy(dx: 7, dy: 7)
+        let side = AssistantResultView.sideInset
+        let bottom = AssistantResultView.bottomInset
+        let x = max(screen.minX + side, min(frame.minX, screen.maxX - frame.width - side))
+        let y = max(screen.minY + bottom, min(frame.minY, screen.maxY - CGFloat(ResultWindowSettings.minimumHeight) + bottom))
+        let origin = CGPoint(x: x, y: y)
+        if origin != frame.origin { window.setFrameOrigin(origin) }
+    }
+
+    private func expandPrompt(_ field: FollowUpComposer, result: Result, settings: ResultWindowSettings) {
+        let start = window.frame
+        let screen = screen(at: start).insetBy(dx: 7, dy: 7)
+        let bottom = start.minY - AssistantResultView.bottomInset
+        let height = min(settings.contentSize.height, screen.maxY - bottom)
+        prompt = nil
+        field.heightChanged = nil
+        field.removeFromSuperview()
+        let view = AssistantResultView(glassFraction: settings.glassFraction, composer: field, dismiss: dismissAction)
+        resultView = view
+        window.styleMask.insert(.resizable)
+        window.title = "Chat"
+        window.isMovableByWindowBackground = true
+        window.contentView = view
+        view.show(result)
+        view.expand(from: start, toHeight: height)
+        view.focusComposer()
     }
 
     func showLanguageChoice(at location: Location, choose: @escaping (TranslationLanguage) -> Void) {
@@ -158,6 +271,10 @@ final class AssistantPanel: NSObject, NSWindowDelegate {
             return
         }
 
+        if let prompt {
+            expandPrompt(prompt, result: result, settings: settings)
+            return
+        }
         let topLeft = window.isVisible ? CGPoint(x: window.frame.minX, y: window.frame.maxY) : nil
         let view = AssistantResultView(glassFraction: settings.glassFraction, dismiss: dismissAction)
         view.show(result)
@@ -181,6 +298,7 @@ final class AssistantPanel: NSObject, NSWindowDelegate {
         let size = CGSize(width: min(preferred.width, maximum.width), height: min(preferred.height, maximum.height))
         position(contentSize: size, at: location, topLeft: topLeft)
         window.makeKeyAndOrderFront(nil)
+        if result.chatSource != nil { view.focusComposer() }
         view.animateAppearance()
     }
 
@@ -194,6 +312,7 @@ final class AssistantPanel: NSObject, NSWindowDelegate {
 
     func hide() {
         actionsMenu?.cancelTrackingWithoutAnimation()
+        prompt = nil
         window.orderOut(nil)
         window.contentView = nil
         resultView = nil
@@ -201,7 +320,7 @@ final class AssistantPanel: NSObject, NSWindowDelegate {
 
     @objc private func selectAction(_ sender: NSMenuItem) {
         guard let actionsMenu, sender.menu === actionsMenu else { return }
-        selectedAction = sender.representedObject as? UUID
+        selectedAction = sender.representedObject as? Choice
     }
 
     private func present(_ view: NSView, at location: Location, first: NSView?) {
