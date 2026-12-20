@@ -5,6 +5,7 @@ import ApplicationServices
 @MainActor
 struct MacAssistant {
     static func main() {
+        RecognitionWorker.runIfRequested()
         let app = NSApplication.shared
         let delegate = AssistantController(demo: CommandLine.arguments.contains("--demo"))
         app.setActivationPolicy(.accessory)
@@ -35,6 +36,7 @@ private final class AssistantController: NSObject, NSApplicationDelegate, NSMenu
         var notice = ""
         var complete = false
         var allowReplacement = true
+        var historyID: UUID?
 
         var isChat: Bool { action == nil }
         var copyText: String { isChat ? followUps.last?.content.text ?? "" : content.text }
@@ -44,11 +46,31 @@ private final class AssistantController: NSObject, NSApplicationDelegate, NSMenu
     private let selectionService = SelectionService()
     private let demo: Bool
     private lazy var model: any ModelServing = demo ? DemoModelClient() : LocalModelClient()
-    private lazy var hotKeys = HotKeys { [weak self] invocation in self?.captureToolboxSelection(invocation) }
+    private let windowManager = WindowManager()
+    private lazy var textOCR = TextOCR()
+    private lazy var ocrNotification = OCRNotification()
+    private lazy var screenshots = ScreenshotController { [weak self] active in
+        self?.hotKeys.screenshotActive = active
+        self?.hotKeys.reset()
+    }
+    private lazy var hotKeys = HotKeys(
+        action: { [weak self] in self?.captureToolboxSelection($0) },
+        windowAction: { [weak self] layout, pid in
+            guard let self else { return }
+            let screens = WindowScreen.current()
+            Task {
+                if !(await self.windowManager.apply(layout, to: pid, screens: screens)) {
+                    NSSound.beep()
+                }
+            }
+        }
+    )
     private var statusItem: NSStatusItem?
     private var permissionItem: NSMenuItem?
     private var panel: AssistantPanel?
     private var settings: SettingsWindow?
+    private lazy var history = ClipboardHistory()
+    private var historyPanel: HistoryPanel?
     private var globalMonitor: Any?
     private var localMonitor: Any?
     private var session: Session?
@@ -67,8 +89,11 @@ private final class AssistantController: NSObject, NSApplicationDelegate, NSMenu
         installApplicationMenu()
         installMenu()
         registerMonitors()
-        hotKeys.configure(preferences.value.toolboxShortcut ?? ToolboxShortcut())
-        refreshSelectionAccess()
+        hotKeys.screenshotAction = { [weak self] in self?.takeScreenshot() }
+        hotKeys.ocrAction = { [weak self] in self?.recognizeText() }
+        if !demo { setupHistory() }
+        hotKeys.configure(preferences.value)
+        refreshAccessibility()
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(frontAppChanged(_:)),
             name: NSWorkspace.didActivateApplicationNotification, object: nil
@@ -78,21 +103,25 @@ private final class AssistantController: NSObject, NSApplicationDelegate, NSMenu
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        dismissHistory()
+        if !demo { history.stop() }
         dismissPanel()
         settings?.close()
         if let globalMonitor { NSEvent.removeMonitor(globalMonitor) }
         if let localMonitor { NSEvent.removeMonitor(localMonitor) }
+        screenshots.cancel()
+        textOCR.cancel()
         hotKeys.stop()
         if let statusItem { NSStatusBar.system.removeStatusItem(statusItem) }
         NSWorkspace.shared.notificationCenter.removeObserver(self)
     }
 
-    func menuWillOpen(_ menu: NSMenu) { refreshSelectionAccess() }
+    func menuWillOpen(_ menu: NSMenu) { refreshAccessibility() }
 
     @discardableResult
-    private func refreshSelectionAccess() -> Bool {
+    private func refreshAccessibility() -> Bool {
         let trusted = AXIsProcessTrusted()
-        permissionItem?.title = trusted ? "Selection Access Enabled" : "Enable Selection Access…"
+        permissionItem?.title = trusted ? "Accessibility Enabled" : "Enable Accessibility…"
         permissionItem?.isEnabled = !trusted
         if trusted {
             hotKeys.start()
@@ -137,7 +166,7 @@ private final class AssistantController: NSObject, NSApplicationDelegate, NSMenu
         let menu = NSMenu()
         menu.delegate = self
         menu.autoenablesItems = false
-        permissionItem = addMenuItem("Enable Selection Access…", action: #selector(requestAccessibility), to: menu)
+        permissionItem = addMenuItem("Enable Accessibility…", action: #selector(requestAccessibility), to: menu)
         if demo { addMenuItem("Try Demo", action: #selector(openSample), to: menu) }
         menu.addItem(.separator())
         addMenuItem("Settings…", action: #selector(openSettings), to: menu, equivalent: ",")
@@ -167,12 +196,16 @@ private final class AssistantController: NSObject, NSApplicationDelegate, NSMenu
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.hotKeys.reset()
+                self.dismissHistory()
                 if self.panel?.isShowingActions != true { self.dismissPanel() }
             }
         }
         localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) {
             [weak self] event in
             self?.hotKeys.reset()
+            if let self, event.window !== self.historyPanel, event.window?.parent !== self.historyPanel {
+                self.dismissHistory()
+            }
             if let self, self.panel?.isShowingActions != true, event.window !== self.panel?.window {
                 self.dismissPanel()
             }
@@ -183,9 +216,78 @@ private final class AssistantController: NSObject, NSApplicationDelegate, NSMenu
     @objc private func frontAppChanged(_ notification: Notification) {
         hotKeys.reset()
         let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+        if !demo { history.switchedApp(to: app) }
         if app?.processIdentifier == ProcessInfo.processInfo.processIdentifier { return }
+        if historyPanel?.browser.target?.processIdentifier != app?.processIdentifier { dismissHistory() }
         dismissPanel()
-        refreshSelectionAccess()
+        refreshAccessibility()
+    }
+
+    private func takeScreenshot() {
+        dismissHistory()
+        screenshots.start()
+    }
+
+    private func recognizeText() {
+        dismissHistory()
+        textOCR.cancel()
+        ocrNotification.hide()
+        screenshots.start { [weak self] image, screen in
+            guard let self else { return }
+            let settings = self.preferences.value
+            let ai = settings.usesOCRAI && !self.demo ? settings.ocrModelConfiguration : nil
+            self.textOCR.start(image, ai: ai) { [weak self] stage in
+                self?.ocrNotification.show(stage, on: screen, usesAI: ai != nil)
+            }
+        }
+    }
+
+    private func setupHistory() {
+        history.onDismiss = { [weak self] in self?.dismissHistory() }
+        history.onSettings = { [weak self] in
+            self?.openSettings()
+            self?.settings?.showHistoryPage()
+        }
+        history.onAI = { [weak self] source, historyID in
+            guard let self else { return }
+            self.dismissPanel()
+            self.session = Session(source: source, selection: nil, location: self.inputLocation(at: NSEvent.mouseLocation))
+            self.session?.historyID = historyID
+            self.render()
+        }
+        history.onMessage = { [weak self] text in
+            guard let self else { return }
+            if self.hotKeys.historyOpen { self.history.notice = text }
+            else { HistoryPanel.showMessage(text) }
+        }
+        hotKeys.historyAction = { [weak self] command, pid in
+            guard let self, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+            switch command {
+            case .open: self.openHistory()
+            case .sequence: self.history.pasteNext(to: pid)
+            case .reset: self.history.resetSequence()
+            }
+        }
+        hotKeys.didPaste = { [weak self] in self?.history.afterPaste() }
+        history.configure(preferences.value.historySettings)
+    }
+
+    private func openHistory() {
+        if hotKeys.historyOpen { dismissHistory(); return }
+        dismissPanel()
+        let target = NSWorkspace.shared.frontmostApplication
+        let browser = historyPanel ?? HistoryPanel(history: history)
+        historyPanel = browser
+        hotKeys.historyOpen = true
+        browser.present(target: target)
+        if history.ready { history.checkForCopy() }
+        else { history.configure(preferences.value.historySettings) }
+    }
+
+    private func dismissHistory() {
+        guard hotKeys.historyOpen else { return }
+        hotKeys.historyOpen = false
+        historyPanel?.dismiss()
     }
 
     @objc private func quit() { NSApp.terminate(nil) }
@@ -269,10 +371,12 @@ private final class AssistantController: NSObject, NSApplicationDelegate, NSMenu
 
     @objc private func requestAccessibility() {
         dismissPanel()
-        guard !refreshSelectionAccess() else { return }
+        guard !refreshAccessibility() else { return }
         let alert = NSAlert()
-        alert.messageText = "Review Selection Access"
+        alert.messageText = "Enable Accessibility"
         alert.informativeText = """
+            Mac Assistant needs Accessibility access for global shortcuts, window management, and selection replacement.
+
             In System Settings, open Privacy & Security → Device Control and Data Access. On earlier versions of macOS, open Accessibility. Add the app from this location.
 
             \(Bundle.main.bundlePath)
@@ -288,7 +392,7 @@ private final class AssistantController: NSObject, NSApplicationDelegate, NSMenu
             if let location = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.systempreferences") {
                 NSWorkspace.shared.open(location)
             }
-        } else if response == .alertSecondButtonReturn, !refreshSelectionAccess() {
+        } else if response == .alertSecondButtonReturn, !refreshAccessibility() {
             let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
             AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
         }
@@ -301,9 +405,11 @@ private final class AssistantController: NSObject, NSApplicationDelegate, NSMenu
     }
 
     @objc private func openSettings() {
+        dismissHistory()
         dismissPanel()
         if settings == nil {
             let controller = SettingsWindow(store: preferences, model: model, hotKeys: hotKeys, demo: demo)
+            if !demo { controller.onHistoryChanged = { [weak self] in self?.history.configure($0) } }
             controller.didClose = { [weak self] in
                 self?.settings = nil
                 DispatchQueue.main.async { [weak self] in
@@ -485,6 +591,19 @@ private final class AssistantController: NSObject, NSApplicationDelegate, NSMenu
     }
 
     private func replaceSelection() {
+        if let current = session, let id = current.historyID, current.stage == .preview,
+           current.followUps.last?.complete == true, !current.copyText.isEmpty {
+            guard history.entries.contains(where: { $0.id == id }) else {
+                panel?.update(notice: "This history entry is no longer available.")
+                return
+            }
+            openHistory()
+            let browser = historyPanel?.browser
+            browser?.selection = id
+            browser?.show(.edit)
+            browser?.draft = current.copyText
+            return
+        }
         guard !demo, let current = session, current.stage == .preview, current.complete,
               current.allowReplacement, let selection = current.selection else { return }
         stopOperation()
@@ -540,8 +659,9 @@ private final class AssistantController: NSObject, NSApplicationDelegate, NSMenu
             }
             let canCopy = current.stage == .preview && !current.copyText.isEmpty
             let canAsk = current.stage == .preview && (current.isChat || canCopy)
-            let canReplace = current.stage == .preview && current.complete && current.allowReplacement
-                && current.selection != nil && !demo
+            let canEditHistory = current.historyID != nil && current.followUps.last?.complete == true && canCopy
+            let canReplace = canEditHistory || (current.stage == .preview && current.complete && current.allowReplacement
+                && current.selection != nil && !demo)
             panel.showResult(AssistantPanel.Result(
                 title: current.action?.kind == .translation ? "Translation" : current.action?.name ?? "New Chat",
                 chatSource: current.isChat ? current.source : nil,

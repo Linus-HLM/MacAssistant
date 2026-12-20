@@ -271,6 +271,7 @@ final class AssistantResultView: NSVisualEffectView {
         copyFeedback?.cancel()
         showCopyIcon(copied: false)
         replaceAction = result.replace
+        replaceButton.title = result.chatSource == nil ? "Replace Selection" : "Review History Edit…"
         grid.row(at: Row.footer.rawValue).isHidden = result.replace == nil
 
         generating = result.isGenerating

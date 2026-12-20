@@ -8,9 +8,14 @@ extension Shortcut {
         guard !flags.intersection([.control, .option, .command]).isEmpty else { return nil }
 
         let label: String
-        if event.keyCode == UInt16(kVK_Space) {
-            label = "Space"
-        } else {
+        switch Int(event.keyCode) {
+        case kVK_Space: label = "Space"
+        case kVK_LeftArrow: label = "←"
+        case kVK_RightArrow: label = "→"
+        case kVK_UpArrow: label = "↑"
+        case kVK_DownArrow: label = "↓"
+        case kVK_Return: label = "↩"
+        default:
             guard let character = event.charactersIgnoringModifiers?.uppercased(),
                   character.range(of: "^[A-Z0-9]$", options: .regularExpression) != nil else { return nil }
             label = character
@@ -59,21 +64,43 @@ final class HotKeys {
         let copy: Copy
     }
 
-    private static let simulatedCopy: Int64 = 0x4D414343
+    private static let simulatedCommand: Int64 = 0x4D414343
     private let action: (Invocation) -> Void
+    private let windowAction: (WindowLayout, pid_t) -> Void
+    var historyAction: ((HistorySettings.Command, pid_t) -> Void)?
+    var historyOpen = false
+    var didPaste: (() -> Void)?
+    private var historyKeys: [HistorySettings.Command: Shortcut] = [:]
+    var screenshotAction: (() -> Void)?
+    var ocrAction: (() -> Void)?
+    var screenshotActive = false
+    var recordingShortcut = false
+    private var screenshot: Shortcut?
+    private var ocr: Shortcut?
     private var shortcut = ToolboxShortcut()
+    private var windows = WindowShortcuts(reserving: .copy)
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
     private var sequence = ShortcutSequence()
-    private var consumedKey: UInt32?
+    private var consumedKeys: Set<UInt32> = []
     private(set) var keyPressCount = 0
 
-    init(action: @escaping (Invocation) -> Void) {
+    init(action: @escaping (Invocation) -> Void, windowAction: @escaping (WindowLayout, pid_t) -> Void) {
+        self.windowAction = windowAction
         self.action = action
     }
 
-    func configure(_ shortcut: ToolboxShortcut) {
-        self.shortcut = shortcut
+    func configure(_ preferences: Preferences) {
+        historyKeys.removeAll()
+        for command in HistorySettings.Command.allCases {
+            guard let key = preferences.historySettings[command],
+                  preferences.historyConflict(key, excluding: command) == nil else { continue }
+            historyKeys[command] = key
+        }
+        screenshot = preferences.effectiveScreenshotShortcut
+        ocr = preferences.effectiveOCRShortcut
+        shortcut = preferences.toolboxShortcut ?? ToolboxShortcut()
+        windows = preferences.effectiveWindowShortcuts
         reset()
     }
 
@@ -97,7 +124,7 @@ final class HotKeys {
 
     func stop() {
         reset()
-        consumedKey = nil
+        consumedKeys.removeAll()
         if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
         if let tap { CFMachPortInvalidate(tap) }
         source = nil
@@ -109,43 +136,86 @@ final class HotKeys {
         keyPressCount &+= 1
     }
 
-    static func copySelection(to pid: pid_t) -> Bool {
+    static func copySelection(to pid: pid_t) -> Bool { postCommand(kVK_ANSI_C, to: pid) }
+    static func paste(to pid: pid_t) -> Bool { postCommand(kVK_ANSI_V, to: pid) }
+
+    private static func postCommand(_ key: Int, to pid: pid_t) -> Bool {
         guard !IsSecureEventInputEnabled(), CGPreflightPostEventAccess(),
               NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
               let source = CGEventSource(stateID: .privateState),
-              let down = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_C), keyDown: true),
-              let up = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_C), keyDown: false)
+              let down = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(key), keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(key), keyDown: false)
         else { return false }
         for event in [down, up] {
             event.flags = [.maskCommand]
-            event.setIntegerValueField(.eventSourceUserData, value: simulatedCopy)
+            event.setIntegerValueField(.eventSourceUserData, value: simulatedCommand)
             event.postToPid(pid)
         }
         return true
     }
 
-    private func handle(_ type: CGEventType, event: CGEvent) -> Bool {
+    func handle(_ type: CGEventType, event: CGEvent) -> Bool {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             reset()
-            consumedKey = nil
+            consumedKeys.removeAll()
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
             return true
         }
-        guard event.getIntegerValueField(.eventSourceUserData) != Self.simulatedCopy else { return true }
+        guard event.getIntegerValueField(.eventSourceUserData) != Self.simulatedCommand else { return true }
         let keyCode = UInt32(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
-        if type == .keyUp, consumedKey == keyCode {
-            consumedKey = nil
-            return false
-        }
+        if type == .keyUp { return consumedKeys.remove(keyCode) == nil }
         guard type == .keyDown else { return true }
-        if event.getIntegerValueField(.keyboardEventAutorepeat) != 0 { return consumedKey != keyCode }
+        if event.getIntegerValueField(.keyboardEventAutorepeat) != 0 { return !consumedKeys.contains(keyCode) }
 
         keyPressCount &+= 1
-        guard matches(event, keyCode: keyCode), !IsSecureEventInputEnabled(),
+        let modifiers = modifierMask(event.flags)
+        if screenshotActive || recordingShortcut {
+            sequence.reset()
+            return true
+        }
+        if let command = historyKeys.first(where: { $0.value.keyCode == keyCode && $0.value.modifiers == modifiers })?.key,
+           let historyAction, !IsSecureEventInputEnabled(), let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier {
+            sequence.reset()
+            consumedKeys.insert(keyCode)
+            DispatchQueue.main.async { historyAction(command, pid) }
+            return false
+        }
+        if let ocr, keyCode == ocr.keyCode, modifiers == ocr.modifiers,
+           let ocrAction, !IsSecureEventInputEnabled() {
+            sequence.reset()
+            consumedKeys.insert(keyCode)
+            DispatchQueue.main.async { ocrAction() }
+            return false
+        }
+        if historyOpen { sequence.reset(); return true }
+        if keyCode == UInt32(kVK_ANSI_V), modifiers == UInt32(cmdKey), let didPaste {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { didPaste() }
+        }
+        if let screenshot, keyCode == screenshot.keyCode, modifiers == screenshot.modifiers,
+           let screenshotAction, !IsSecureEventInputEnabled() {
+            sequence.reset()
+            consumedKeys.insert(keyCode)
+            DispatchQueue.main.async { screenshotAction() }
+            return false
+        }
+        let toolbox = matchesToolbox(event, keyCode: keyCode, modifiers: modifiers)
+        let layout = windows.enabled && !toolbox
+            ? windows.layout(keyCode: keyCode, modifiers: modifiers) : nil
+        guard toolbox || layout != nil, !IsSecureEventInputEnabled(),
               let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
               pid != ProcessInfo.processInfo.processIdentifier else {
             sequence.reset()
             return true
+        }
+
+        if let layout {
+            sequence.reset()
+            consumedKeys.insert(keyCode)
+            DispatchQueue.main.async { [weak self] in
+                guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+                self?.windowAction(layout, pid)
+            }
+            return false
         }
 
         let nativeCopy = shortcut.chord.isCopy
@@ -161,18 +231,21 @@ final class HotKeys {
             }
         }
         // A normal ⌘C always reaches the source app. A custom shortcut runs Copy separately.
-        if !nativeCopy { consumedKey = keyCode }
+        if !nativeCopy { consumedKeys.insert(keyCode) }
         return nativeCopy
     }
 
-    private func matches(_ event: CGEvent, keyCode: UInt32) -> Bool {
-        let key = shortcut.chord
-        let flags = event.flags
+    private func modifierMask(_ flags: CGEventFlags) -> UInt32 {
         var modifiers: UInt32 = 0
         if flags.contains(.maskControl) { modifiers |= UInt32(controlKey) }
         if flags.contains(.maskAlternate) { modifiers |= UInt32(optionKey) }
         if flags.contains(.maskShift) { modifiers |= UInt32(shiftKey) }
         if flags.contains(.maskCommand) { modifiers |= UInt32(cmdKey) }
+        return modifiers
+    }
+
+    private func matchesToolbox(_ event: CGEvent, keyCode: UInt32, modifiers: UInt32) -> Bool {
+        let key = shortcut.chord
         guard modifiers == key.modifiers else { return false }
         if key.isCopy, let character = NSEvent(cgEvent: event)?.charactersIgnoringModifiers, !character.isEmpty {
             return character.lowercased() == "c"

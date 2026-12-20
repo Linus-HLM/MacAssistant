@@ -102,6 +102,8 @@ struct Shortcut: Codable, Equatable, Sendable {
         lhs.keyCode == rhs.keyCode && lhs.modifiers == rhs.modifiers
     }
 
+    static let screenshot = Shortcut(keyCode: UInt32(kVK_ANSI_Z), modifiers: UInt32(controlKey | cmdKey), key: "Z")
+    static let textOCR = Shortcut(keyCode: UInt32(kVK_ANSI_A), modifiers: UInt32(controlKey | cmdKey), key: "A")
     static let copy = Shortcut(keyCode: UInt32(kVK_ANSI_C), modifiers: UInt32(cmdKey), key: "C")
 
     var isCopy: Bool { modifiers == UInt32(cmdKey) && key == "C" }
@@ -143,6 +145,65 @@ struct Preferences: Codable {
     var model = ModelConfiguration()
     var toolboxShortcut: ToolboxShortcut?
     var resultWindow: ResultWindowSettings?
+    var windowShortcuts: WindowShortcuts?
+    var screenshotShortcut: Shortcut?
+    var ocrShortcut: Shortcut?
+    var ocrAIEnabled: Bool?
+    var ocrModelIdentifier: String?
+    var history: HistorySettings?
+
+    var usesOCRAI: Bool { ocrAIEnabled ?? true }
+
+    // Share the local server address with chat, but keep the model choice independent.
+    var ocrModelConfiguration: ModelConfiguration {
+        let name = ocrModelIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return ModelConfiguration(baseAddress: model.baseAddress,
+                                  identifier: name.isEmpty ? ModelConfiguration.defaultOCRModel : name,
+                                  thinkingEnabled: false)
+    }
+
+    // Leave previously assigned shortcuts intact when upgrading.
+    var effectiveOCRShortcut: Shortcut? {
+        let key = ocrShortcut ?? .textOCR
+        return ocrConflict(key) == nil ? key : nil
+    }
+
+    func ocrConflict(_ key: Shortcut) -> String? {
+        if let conflict = sharedConflict(key) { return conflict }
+        return historyCommand(for: key)?.rawValue
+    }
+
+    var historySettings: HistorySettings { history ?? HistorySettings() }
+
+    func historyCommand(for chord: Shortcut) -> HistorySettings.Command? {
+        HistorySettings.Command.allCases.first { historySettings[$0] == chord }
+    }
+
+    func historyConflict(_ chord: Shortcut, excluding command: HistorySettings.Command) -> String? {
+        if let conflict = sharedConflict(chord) { return conflict }
+        if chord == effectiveOCRShortcut { return "Text OCR" }
+        return HistorySettings.Command.allCases.first { $0 != command && historySettings[$0] == chord }?.rawValue
+    }
+
+    private func sharedConflict(_ chord: Shortcut) -> String? {
+        if chord == .copy || chord.isCopy { return "Copy" }
+        if chord == toolboxShortcut?.chord { return "AI" }
+        if chord == effectiveScreenshotShortcut { return "Screenshot" }
+        if let layout = effectiveWindowShortcuts.layout(keyCode: chord.keyCode, modifiers: chord.modifiers) { return layout.title }
+        return nil
+    }
+
+    var effectiveScreenshotShortcut: Shortcut? {
+        let key = screenshotShortcut ?? .screenshot
+        guard toolboxShortcut?.chord != key,
+              effectiveWindowShortcuts.layout(keyCode: key.keyCode, modifiers: key.modifiers) == nil else { return nil }
+        return key
+    }
+
+    var effectiveWindowShortcuts: WindowShortcuts {
+        windowShortcuts ?? WindowShortcuts(reserving: toolboxShortcut?.chord ?? .copy)
+    }
+
     private var migratedToLlamaCpp: Bool? = true
 
     mutating func migrateModelDefaults() -> Bool {
